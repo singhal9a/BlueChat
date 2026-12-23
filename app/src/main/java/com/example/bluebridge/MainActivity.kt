@@ -510,30 +510,36 @@ class MainActivity : Activity() {
         }
 
         @JavascriptInterface
-        fun beginFileTransfer(transferId: String, name: String, mime: String, size: Long, room: String) {
+        fun beginFileTransfer(transferId: String, name: String, mime: String, size: Long, room: String): Boolean {
             if (peers.isEmpty()) {
                 emit("fileTransferError", JSONObject().put("name", name).put("reason", "Connect to a nearby person before sharing a file.").toString())
-                return
+                return false
             }
             val packet = JSONObject().put("id", "$transferId:start").put("type", "fileStart").put("transferId", transferId)
                 .put("name", name).put("mime", mime).put("size", size).put("room", room).put("ttl", 6)
-            if (broadcast(packet) == 0) emit("fileTransferError", JSONObject().put("name", name).put("reason", "Could not send the file to a connected phone.").toString())
+            val sent = broadcast(packet) > 0
+            if (!sent) emit("fileTransferError", JSONObject().put("name", name).put("reason", "Could not send the file to a connected phone.").toString())
+            return sent
         }
 
         @JavascriptInterface
-        fun sendFileChunk(transferId: String, index: Int, base64: String) {
+        fun sendFileChunk(transferId: String, index: Int, base64: String): Boolean {
             val packet = JSONObject().put("id", "$transferId:chunk:$index").put("type", "fileChunk").put("transferId", transferId)
                 .put("index", index).put("data", base64).put("ttl", 6)
-            if (broadcast(packet) == 0) emit("fileTransferError", JSONObject().put("name", "Attachment").put("reason", "Bluetooth connection was lost during transfer.").toString())
+            val sent = broadcast(packet) > 0
+            if (!sent) emit("fileTransferError", JSONObject().put("name", "Attachment").put("reason", "Bluetooth connection was lost during transfer.").toString())
             else emit("fileSendProgress", JSONObject().put("transferId", transferId).put("index", index).toString())
+            return sent
         }
 
         @JavascriptInterface
-        fun endFileTransfer(transferId: String, name: String) {
+        fun endFileTransfer(transferId: String, name: String): Boolean {
             val packet = JSONObject().put("id", "$transferId:end").put("type", "fileEnd").put("transferId", transferId)
                 .put("name", name).put("ttl", 6)
-            if (broadcast(packet) == 0) emit("fileTransferError", JSONObject().put("name", name).put("reason", "Could not finish sending the attachment.").toString())
+            val sent = broadcast(packet) > 0
+            if (!sent) emit("fileTransferError", JSONObject().put("name", name).put("reason", "Could not finish sending the attachment.").toString())
             else emit("fileSendComplete", JSONObject().put("transferId", transferId).put("name", name).toString())
+            return sent
         }
 
         @JavascriptInterface
