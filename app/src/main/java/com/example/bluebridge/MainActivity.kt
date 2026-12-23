@@ -28,6 +28,7 @@ class MainActivity : Activity() {
     @Volatile private var server: BluetoothServerSocket? = null
     @Volatile private var serverStarting = false
     @Volatile private var receiverRegistered = false
+    @Volatile private var discoverabilityRequested = false
     @Volatile private var localDisplayName = "BlueBridge user"
     private val uuid: UUID = UUID.fromString("4d2b6f70-8c4e-4d0a-9a6b-7a2b8c5d1e10")
 
@@ -102,6 +103,7 @@ class MainActivity : Activity() {
                 startActivityForResult(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE), 45)
             } else {
                 startServer()
+                requestDiscoverability()
             }
         } catch (e: Exception) {
             emit("error", "Bluetooth initialisation failed: ${e.message ?: e.javaClass.simpleName}")
@@ -111,13 +113,38 @@ class MainActivity : Activity() {
     @Deprecated("Deprecated in Android API; retained for compatibility")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode == 45) {
+        if (requestCode == 46) {
+            discoverabilityRequested = false
+            if (resultCode > 0) {
+                discoverabilityRequested = true
+                emit("status", "This phone is discoverable for up to 5 minutes. Keep BlueBridge open.")
+            } else {
+                emit("error", "Discoverability was not allowed. The other phone may not be able to find this phone.")
+            }
+        } else if (requestCode == 45) {
             if (resultCode == RESULT_OK) {
                 startServer()
+                requestDiscoverability()
                 discover()
             } else {
                 emit("error", "Bluetooth was not enabled. Enable it and tap Scan.")
             }
+        }
+    }
+
+    private fun requestDiscoverability() {
+        if (Build.VERSION.SDK_INT < 31 || !hasBtPermissions()) return
+        if (discoverabilityRequested) return
+        try {
+            discoverabilityRequested = true
+            val intent = Intent(BluetoothAdapter.ACTION_REQUEST_DISCOVERABLE).apply {
+                putExtra(BluetoothAdapter.EXTRA_DISCOVERABLE_DURATION, 300)
+            }
+            emit("status", "Please allow BlueBridge to make this phone discoverable for up to 5 minutes.")
+            startActivityForResult(intent, 46)
+        } catch (e: Exception) {
+            discoverabilityRequested = false
+            emit("error", "Could not request Bluetooth discoverability: ${e.message ?: e.javaClass.simpleName}")
         }
     }
 
@@ -131,9 +158,10 @@ class MainActivity : Activity() {
                 val listeningSocket = adapter?.listenUsingRfcommWithServiceRecord("BlueBridge", uuid)
                     ?: throw IllegalStateException("Bluetooth adapter unavailable")
                 server = listeningSocket
-                emit("status", "Listening for BlueBridge connections")
+                emit("status", "BlueBridge listener ready; waiting for an incoming connection")
                 while (!isFinishing) {
                     val socket = listeningSocket.accept()
+                    emit("status", "Incoming Bluetooth socket accepted; completing handshake…")
                     attach(socket)
                 }
             } catch (e: Exception) {
@@ -227,9 +255,13 @@ class MainActivity : Activity() {
         thread(name = "BlueBridge-RFCOMM-connect") {
             var socket: BluetoothSocket? = null
             try {
+                emit("status", "Stopping Bluetooth discovery before connecting…")
                 adapter?.cancelDiscovery()
+                emit("status", "Creating secure BlueBridge Bluetooth socket…")
                 socket = device.createRfcommSocketToServiceRecord(uuid)
+                emit("status", "Negotiating secure Bluetooth connection with $deviceName…")
                 socket.connect()
+                emit("status", "Bluetooth connection established; exchanging app identity…")
                 attach(socket)
                 socket = null
             } catch (e: Exception) {
