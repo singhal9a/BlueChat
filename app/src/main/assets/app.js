@@ -26,8 +26,8 @@ function esc(s) {
 function nativeCall(name, ...args) {
   try {
     if (window.Android && typeof Android[name] === 'function') {
-      Android[name](...args);
-      return true;
+      const result = Android[name](...args);
+      return result !== false;
     }
   } catch (e) {
     setState('Android bridge error: ' + (e.message || e));
