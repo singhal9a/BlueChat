@@ -73,6 +73,18 @@ function connectTo(address) {
   }
 }
 
+function updateMessageStatus(messageId, status) {
+  const target = Array.from(document.querySelectorAll('.msg')).find(el => el.dataset.messageId === messageId);
+  if (!target) return;
+  const current = target.dataset.status || '';
+  const rank = { sending: 1, sent: 2, delivered: 3, failed: 4 };
+  if (current === 'delivered' && status !== 'delivered') return;
+  if (rank[status] < rank[current]) return;
+  target.dataset.status = status;
+  const meta = target.querySelector('.meta');
+  if (meta) meta.textContent = meta.textContent.replace(/ · (sending|sent|delivered|failed)$/, ' · ' + status);
+}
+
 function addMessage(packet, mine = false, status = '') {
   if (!packet.id || messages.has(packet.id)) return;
   messages.add(packet.id);
@@ -82,6 +94,7 @@ function addMessage(packet, mine = false, status = '') {
   const el = document.createElement('div');
   el.className = 'msg' + (mine ? ' mine' : '');
   el.dataset.messageId = packet.id;
+  if (mine && status) el.dataset.status = status;
 
   let content = '';
   if (packet.type === 'file') {
@@ -121,7 +134,12 @@ function send() {
     createdAt: Date.now()
   };
   addMessage(packet, true, 'sending');
-  nativeCall('sendText', value, 'everyone');
+  const accepted = nativeCall('sendText', value, 'everyone', packet.id);
+  if (!accepted) {
+    updateMessageStatus(packet.id, 'failed');
+    setState('Message could not be sent. Check your Bluetooth connection and try again.', false);
+    return;
+  }
   $('message').value = '';
 }
 
@@ -185,15 +203,24 @@ function handleNativeEvent(event, value) {
     return;
   }
 
+  if (event === 'sent') {
+    updateMessageStatus(packet.messageId || '', 'sent');
+    return;
+  }
+
+  if (event === 'sendFailed') {
+    updateMessageStatus(packet.messageId || '', 'failed');
+    setState(packet.reason || 'Message could not be sent. Check your Bluetooth connection.', false);
+    return;
+  }
+
   if (event === 'message') {
     addMessage(packet, false);
     return;
   }
 
   if (event === 'delivery') {
-    const target = Array.from(document.querySelectorAll('.msg')).find(el => el.dataset.messageId === (packet.messageId || ''));
-    const meta = target?.querySelector('.meta');
-    if (meta) meta.textContent = meta.textContent.replace(/sending|sent/g, 'delivered');
+    updateMessageStatus(packet.messageId || '', 'delivered');
     return;
   }
 
