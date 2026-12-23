@@ -25,6 +25,7 @@ import kotlin.concurrent.thread
 
 class MainActivity : Activity() {
     private lateinit var web: WebView
+    private var fileChooserCallback: ValueCallback<Array<Uri>>? = null
     private val adapter: BluetoothAdapter? by lazy {
         (getSystemService(BLUETOOTH_SERVICE) as BluetoothManager).adapter
     }
@@ -48,7 +49,32 @@ class MainActivity : Activity() {
         web.settings.javaScriptEnabled = true
         web.settings.domStorageEnabled = true
         web.settings.allowFileAccess = true
-        web.settings.allowContentAccess = false
+        web.settings.allowContentAccess = true
+        web.webChromeClient = object : WebChromeClient() {
+            override fun onShowFileChooser(
+                webView: WebView?,
+                filePathCallback: ValueCallback<Array<Uri>>?,
+                fileChooserParams: FileChooserParams?
+            ): Boolean {
+                this@MainActivity.fileChooserCallback?.onReceiveValue(null)
+                if (filePathCallback == null) return false
+                this@MainActivity.fileChooserCallback = filePathCallback
+                return try {
+                    val chooserIntent = fileChooserParams?.createIntent()
+                        ?: Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                            addCategory(Intent.CATEGORY_OPENABLE)
+                            type = "*/*"
+                        }
+                    startActivityForResult(chooserIntent, 47)
+                    true
+                } catch (e: Exception) {
+                    this@MainActivity.fileChooserCallback = null
+                    filePathCallback.onReceiveValue(null)
+                    emit("error", "Could not open the file picker: ${e.message ?: e.javaClass.simpleName}")
+                    false
+                }
+            }
+        }
         web.addJavascriptInterface(Bridge(), "Android")
         setContentView(web)
         web.loadUrl("file:///android_asset/index.html")
@@ -139,6 +165,10 @@ class MainActivity : Activity() {
             } else {
                 emit("error", "Bluetooth was not enabled. Enable it and tap Scan.")
             }
+        } else if (requestCode == 47) {
+            val callback = fileChooserCallback
+            fileChooserCallback = null
+            callback?.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(resultCode, data))
         }
     }
 
@@ -491,13 +521,13 @@ class MainActivity : Activity() {
         }
 
         @JavascriptInterface
-        fun sendText(text: String, room: String) {
+        fun sendText(text: String, room: String, messageId: String): Boolean {
             if (peers.isEmpty()) {
-                emit("error", "No Bluetooth peer is connected. Connect first, then send your message.")
-                return
+                emit("sendFailed", JSONObject().put("messageId", messageId).put("reason", "No Bluetooth peer is connected. Connect first, then send your message.").toString())
+                return false
             }
             val packet = JSONObject()
-                .put("id", UUID.randomUUID().toString())
+                .put("id", messageId)
                 .put("type", "text")
                 .put("from", "me")
                 .put("fromName", localDisplayName)
@@ -505,8 +535,14 @@ class MainActivity : Activity() {
                 .put("body", text)
                 .put("ttl", 6)
                 .put("createdAt", System.currentTimeMillis())
-            emit("outgoing", packet.toString())
-            broadcast(packet)
+            val sentCount = broadcast(packet)
+            return if (sentCount > 0) {
+                emit("sent", JSONObject().put("messageId", messageId).toString())
+                true
+            } else {
+                emit("sendFailed", JSONObject().put("messageId", messageId).put("reason", "Bluetooth could not send the message.").toString())
+                false
+            }
         }
 
         @JavascriptInterface
@@ -604,6 +640,8 @@ class MainActivity : Activity() {
             try { unregisterReceiver(receiver) } catch (_: Exception) {}
             receiverRegistered = false
         }
+        fileChooserCallback?.onReceiveValue(null)
+        fileChooserCallback = null
         peers.values.forEach { try { it.socket.close() } catch (_: Exception) {} }
         try { server?.close() } catch (_: Exception) {}
         super.onDestroy()
