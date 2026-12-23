@@ -419,17 +419,17 @@ class MainActivity : Activity() {
         val safeName = transfer.name.substringAfterLast('/').substringAfterLast('\\').ifBlank { "attachment" }
         if (Build.VERSION.SDK_INT >= 29) {
             val values = ContentValues().apply {
-                put(MediaStore.Downloads.DISPLAY_NAME, safeName)
-                put(MediaStore.Downloads.MIME_TYPE, transfer.mime)
-                put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/BlueBridge")
-                put(MediaStore.Downloads.IS_PENDING, 1)
+                put(MediaStore.MediaColumns.DISPLAY_NAME, safeName)
+                put(MediaStore.MediaColumns.MIME_TYPE, transfer.mime)
+                put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/BlueBridge")
+                put(MediaStore.MediaColumns.IS_PENDING, 1)
             }
             val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
                 ?: throw IllegalStateException("Could not create a file in Downloads")
             try {
                 contentResolver.openOutputStream(uri)?.use { output -> FileInputStream(transfer.file).use { input -> input.copyTo(output) } }
                     ?: throw IllegalStateException("Could not write the received attachment")
-                val ready = ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }
+                val ready = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
                 contentResolver.update(uri, ready, null, null)
                 return uri
             } catch (e: Exception) {
@@ -538,14 +538,16 @@ class MainActivity : Activity() {
 
         @JavascriptInterface
         fun openReceivedFile(uri: String) {
-            try {
-                val intent = Intent(Intent.ACTION_VIEW).apply {
-                    setDataAndType(Uri.parse(uri), "*/*")
-                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            runOnUiThread {
+                try {
+                    val intent = Intent(Intent.ACTION_VIEW).apply {
+                        setDataAndType(Uri.parse(uri), "*/*")
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                    startActivity(Intent.createChooser(intent, "Open attachment"))
+                } catch (e: Exception) {
+                    emit("error", "Could not open attachment: ${e.message ?: e.javaClass.simpleName}")
                 }
-                startActivity(Intent.createChooser(intent, "Open attachment"))
-            } catch (e: Exception) {
-                emit("error", "Could not open attachment: ${e.message ?: e.javaClass.simpleName}")
             }
         }
 
