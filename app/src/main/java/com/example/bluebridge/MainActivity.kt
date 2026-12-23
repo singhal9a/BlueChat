@@ -9,27 +9,34 @@ import android.os.Build
 import android.os.Bundle
 import android.webkit.*
 import org.json.JSONObject
-import java.io.*
+import java.io.BufferedReader
+import java.io.InputStreamReader
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.concurrent.thread
 
 class MainActivity : Activity() {
     private lateinit var web: WebView
-    private val adapter: BluetoothAdapter? by lazy { (getSystemService(BLUETOOTH_SERVICE) as BluetoothManager).adapter }
+    private val adapter: BluetoothAdapter? by lazy {
+        (getSystemService(BLUETOOTH_SERVICE) as BluetoothManager).adapter
+    }
     private val peers = ConcurrentHashMap<String, Peer>()
+    private val peerNames = ConcurrentHashMap<String, String>()
     private val seen = ConcurrentHashMap.newKeySet<String>()
-    private var server: BluetoothServerSocket? = null
-    private var receiverRegistered = false
-    private val uuid: UUID = UUID.fromString("4d2b6f70-8c4e-4d0a-9a6b-7a2b8c5d1e10")
     private val found = ConcurrentHashMap<String, BluetoothDevice>()
+    private val connecting = ConcurrentHashMap.newKeySet<String>()
+    @Volatile private var server: BluetoothServerSocket? = null
+    @Volatile private var serverStarting = false
+    @Volatile private var receiverRegistered = false
+    @Volatile private var localDisplayName = "BlueBridge user"
+    private val uuid: UUID = UUID.fromString("4d2b6f70-8c4e-4d0a-9a6b-7a2b8c5d1e10")
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         web = WebView(this)
         web.settings.javaScriptEnabled = true
         web.settings.domStorageEnabled = true
-        web.settings.allowFileAccess = false
+        web.settings.allowFileAccess = true
         web.settings.allowContentAccess = false
         web.addJavascriptInterface(Bridge(), "Android")
         setContentView(web)
@@ -37,79 +44,201 @@ class MainActivity : Activity() {
         requestBtPermissions()
     }
 
-    private fun requestBtPermissions() {
-        val wanted = if (Build.VERSION.SDK_INT >= 31) arrayOf(Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT, Manifest.permission.BLUETOOTH_ADVERTISE) else arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
-        val missing = wanted.filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
-        if (missing.isNotEmpty()) requestPermissions(missing.toTypedArray(), 44) else ensureBluetooth()
+    private fun hasBtPermissions(): Boolean {
+        val required = if (Build.VERSION.SDK_INT >= 31) {
+            arrayOf(
+                Manifest.permission.BLUETOOTH_SCAN,
+                Manifest.permission.BLUETOOTH_CONNECT,
+                Manifest.permission.BLUETOOTH_ADVERTISE
+            )
+        } else {
+            arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
+        }
+        return required.all { checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED }
     }
 
-    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+    private fun requestBtPermissions() {
+        if (hasBtPermissions()) {
+            ensureBluetooth()
+            discover()
+            return
+        }
+        val required = if (Build.VERSION.SDK_INT >= 31) {
+            arrayOf(
+                Manifest.permission.BLUETOOTH_SCAN,
+                Manifest.permission.BLUETOOTH_CONNECT,
+                Manifest.permission.BLUETOOTH_ADVERTISE
+            )
+        } else {
+            arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
+        }
+        emit("status", "Waiting for Bluetooth permissions…")
+        requestPermissions(required, 44)
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode == 44 && grantResults.all { it == PackageManager.PERMISSION_GRANTED }) ensureBluetooth()
-        else emit("error", "Bluetooth permissions are required.")
+        if (requestCode == 44 && hasBtPermissions()) {
+            ensureBluetooth()
+            discover()
+        } else if (requestCode == 44) {
+            emit("error", "Bluetooth permissions were denied. Allow Nearby devices permission in Android Settings and reopen BlueBridge.")
+        }
     }
 
     private fun ensureBluetooth() {
-        val a = adapter ?: run { emit("error", "Bluetooth is unavailable on this device."); return }
-        if (!a.isEnabled) startActivityForResult(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE), 45) else startServer()
+        try {
+            val bluetooth = adapter
+            if (bluetooth == null) {
+                emit("error", "Bluetooth is unavailable on this device.")
+                return
+            }
+            if (!bluetooth.isEnabled) {
+                emit("status", "Please enable Bluetooth to continue.")
+                startActivityForResult(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE), 45)
+            } else {
+                startServer()
+            }
+        } catch (e: Exception) {
+            emit("error", "Bluetooth initialisation failed: ${e.message ?: e.javaClass.simpleName}")
+        }
     }
 
+    @Deprecated("Deprecated in Android API; retained for compatibility")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode == 45 && resultCode == RESULT_OK) startServer()
+        if (requestCode == 45) {
+            if (resultCode == RESULT_OK) {
+                startServer()
+                discover()
+            } else {
+                emit("error", "Bluetooth was not enabled. Enable it and tap Scan.")
+            }
+        }
     }
 
     private fun startServer() {
-        thread {
+        synchronized(this) {
+            if (serverStarting || server != null) return
+            serverStarting = true
+        }
+        thread(name = "BlueBridge-RFCOMM-listener") {
             try {
-                server?.close()
-                server = adapter?.listenUsingRfcommWithServiceRecord("BlueBridge", uuid)
-                emit("status", "Listening for Bluetooth peers")
+                val listeningSocket = adapter?.listenUsingRfcommWithServiceRecord("BlueBridge", uuid)
+                    ?: throw IllegalStateException("Bluetooth adapter unavailable")
+                server = listeningSocket
+                emit("status", "Listening for BlueBridge connections")
                 while (!isFinishing) {
-                    val socket = server?.accept() ?: break
+                    val socket = listeningSocket.accept()
                     attach(socket)
                 }
-            } catch (e: Exception) { emit("error", "Listener stopped: ${e.message}") }
+            } catch (e: Exception) {
+                if (!isFinishing) emit("error", "Bluetooth listener error: ${e.message ?: e.javaClass.simpleName}")
+            } finally {
+                try { server?.close() } catch (_: Exception) {}
+                server = null
+                serverStarting = false
+            }
         }
     }
 
     private fun discover() {
+        if (!hasBtPermissions()) {
+            emit("status", "Waiting for Bluetooth permissions before scanning.")
+            return
+        }
         try {
-            val a = adapter ?: return
+            val bluetooth = adapter ?: run {
+                emit("error", "Bluetooth is unavailable on this device.")
+                return
+            }
             found.clear()
             val filter = IntentFilter(BluetoothDevice.ACTION_FOUND)
             if (!receiverRegistered) {
-                if (Build.VERSION.SDK_INT >= 33) registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED) else registerReceiver(receiver, filter)
+                if (Build.VERSION.SDK_INT >= 33) {
+                    registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED)
+                } else {
+                    @Suppress("DEPRECATION")
+                    registerReceiver(receiver, filter)
+                }
                 receiverRegistered = true
             }
-            a.cancelDiscovery(); a.startDiscovery()
-            emit("status", "Scanning for nearby Bluetooth devices")
-        } catch (e: Exception) { emit("error", e.message ?: "Discovery failed") }
+            bluetooth.cancelDiscovery()
+            val started = bluetooth.startDiscovery()
+            emit("status", if (started) "Scanning for nearby Bluetooth devices…" else "Bluetooth scan could not start. Check Bluetooth and try again.")
+        } catch (e: Exception) {
+            emit("error", "Bluetooth scan failed: ${e.message ?: e.javaClass.simpleName}")
+        }
     }
 
     private val receiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
-            if (intent?.action == BluetoothDevice.ACTION_FOUND) {
+            if (intent?.action != BluetoothDevice.ACTION_FOUND) return
+            try {
                 @Suppress("DEPRECATION")
-                val d = intent.getParcelableExtra<BluetoothDevice>(BluetoothDevice.EXTRA_DEVICE)
-                d?.let {
+                val device = intent.getParcelableExtra<BluetoothDevice>(BluetoothDevice.EXTRA_DEVICE)
+                device?.let {
                     found[it.address] = it
-                    val name = try { it.name ?: "Nearby device" } catch (_: Exception) { "Nearby device" }
-                    emit("device", JSONObject().put("name", name).put("address", it.address).toString())
+                    val friendlyName = try { it.name?.takeIf { n -> n.isNotBlank() } ?: "Nearby device" }
+                    catch (_: SecurityException) { "Nearby device" }
+                    emit(
+                        "device",
+                        JSONObject().put("name", friendlyName).put("address", it.address).toString()
+                    )
                 }
+            } catch (e: Exception) {
+                emit("error", "Could not read a nearby Bluetooth device: ${e.message ?: e.javaClass.simpleName}")
             }
         }
     }
 
     private fun connect(address: String) {
-        val device = found[address] ?: try { adapter?.getRemoteDevice(address) } catch (_: Exception) { null }
-        if (device == null) { emit("error", "Device not found"); return }
-        thread {
+        if (!hasBtPermissions()) {
+            emit("error", "Bluetooth permission is missing. Allow Nearby devices permission and try again.")
+            return
+        }
+        if (!BluetoothAdapter.checkBluetoothAddress(address)) {
+            emit("error", "The selected Bluetooth address is invalid. Scan again.")
+            return
+        }
+        if (peers.containsKey(address) || !connecting.add(address)) return
+
+        val device = try {
+            found[address] ?: adapter?.getRemoteDevice(address)
+        } catch (e: Exception) {
+            connecting.remove(address)
+            emit("connectionFailed", JSONObject().put("address", address).put("reason", e.message ?: "Device lookup failed").toString())
+            return
+        }
+
+        if (device == null) {
+            connecting.remove(address)
+            emit("connectionFailed", JSONObject().put("address", address).put("reason", "Device not found. Scan again.").toString())
+            return
+        }
+
+        val deviceName = try { device.name ?: "nearby device" } catch (_: Exception) { "nearby device" }
+        emit("connecting", JSONObject().put("address", address).put("name", deviceName).toString())
+
+        thread(name = "BlueBridge-RFCOMM-connect") {
+            var socket: BluetoothSocket? = null
             try {
                 adapter?.cancelDiscovery()
-                val socket = device.createRfcommSocketToServiceRecord(uuid)
-                socket.connect(); attach(socket)
-            } catch (e: Exception) { emit("error", "Connection failed: ${e.message}") }
+                socket = device.createRfcommSocketToServiceRecord(uuid)
+                socket.connect()
+                attach(socket)
+                socket = null
+            } catch (e: Exception) {
+                try { socket?.close() } catch (_: Exception) {}
+                val reason = e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName
+                emit("connectionFailed", JSONObject().put("address", address).put("reason", reason).toString())
+            } finally {
+                connecting.remove(address)
+            }
         }
     }
 
@@ -117,8 +246,23 @@ class MainActivity : Activity() {
         val address = socket.remoteDevice.address
         val peer = Peer(socket, address)
         peers[address] = peer
-        emit("peer", JSONObject().put("address", address).put("name", try { socket.remoteDevice.name ?: "Bluetooth peer" } catch (_: Exception) { "Bluetooth peer" }).put("connected", true).toString())
-        thread {
+
+        val systemName = try { socket.remoteDevice.name?.takeIf { it.isNotBlank() } }
+        catch (_: Exception) { null }
+        val display = peerNames[address] ?: systemName ?: "Bluetooth peer"
+        emit(
+            "peer",
+            JSONObject().put("address", address).put("name", display).put("connected", true).toString()
+        )
+
+        peer.send(
+            JSONObject()
+                .put("id", UUID.randomUUID().toString())
+                .put("type", "hello")
+                .put("displayName", localDisplayName)
+        )
+
+        thread(name = "BlueBridge-peer-reader") {
             try {
                 val input = BufferedReader(InputStreamReader(socket.inputStream))
                 while (true) {
@@ -126,27 +270,48 @@ class MainActivity : Activity() {
                     if (line.length > 12_000_000) continue
                     receive(JSONObject(line), address)
                 }
-            } catch (_: Exception) { }
-            finally {
-                peers.remove(address); try { socket.close() } catch (_: Exception) {}
+            } catch (_: Exception) {
+            } finally {
+                peers.remove(address)
+                peerNames.remove(address)
+                try { socket.close() } catch (_: Exception) {}
                 emit("peer", JSONObject().put("address", address).put("connected", false).toString())
             }
         }
     }
 
     private fun receive(packet: JSONObject, fromAddress: String) {
+        val type = packet.optString("type")
+        if (type == "hello") {
+            val name = packet.optString("displayName").trim().take(32).ifBlank { "Bluetooth peer" }
+            peerNames[fromAddress] = name
+            emit("peer", JSONObject().put("address", fromAddress).put("name", name).put("connected", true).toString())
+            return
+        }
+
         val id = packet.optString("id")
         if (id.isBlank()) return
-        if (packet.optString("type") == "ack") {
+        if (type == "ack") {
             emit("delivery", packet.toString())
             val ackTtl = packet.optInt("ttl", 0)
-            if (ackTtl > 0) { packet.put("ttl", ackTtl - 1); peers.values.filter { it.address != fromAddress }.forEach { it.send(packet) } }
+            if (ackTtl > 0) {
+                packet.put("ttl", ackTtl - 1)
+                peers.values.filter { it.address != fromAddress }.forEach { it.send(packet) }
+            }
             return
         }
         if (!seen.add(id)) return
+
         emit("message", packet.toString())
-        val ack = JSONObject().put("id", java.util.UUID.randomUUID().toString()).put("type", "ack").put("messageId", id).put("from", "peer").put("status", "delivered").put("ttl", 6)
+        val ack = JSONObject()
+            .put("id", UUID.randomUUID().toString())
+            .put("type", "ack")
+            .put("messageId", id)
+            .put("from", "peer")
+            .put("status", "delivered")
+            .put("ttl", 6)
         peers[fromAddress]?.send(ack)
+
         val ttl = packet.optInt("ttl", 0)
         if (ttl > 0) {
             packet.put("ttl", ttl - 1)
@@ -156,39 +321,124 @@ class MainActivity : Activity() {
 
     private fun broadcast(packet: JSONObject) {
         val id = packet.optString("id")
-        seen.add(id)
+        if (id.isNotBlank()) seen.add(id)
         peers.values.forEach { it.send(packet) }
     }
 
     private fun emit(event: String, value: String) {
         runOnUiThread {
-            val safe = JSONObject.quote(value)
-            if (::web.isInitialized) web.evaluateJavascript("window.onNativeEvent && window.onNativeEvent(${JSONObject.quote(event)}, $safe)", null)
+            if (::web.isInitialized) {
+                web.evaluateJavascript(
+                    "window.onNativeEvent && window.onNativeEvent(${JSONObject.quote(event)}, ${JSONObject.quote(value)})",
+                    null
+                )
+            }
         }
     }
 
     inner class Bridge {
-        @JavascriptInterface fun start() { runOnUiThread { ensureBluetooth(); discover() } }
-        @JavascriptInterface fun scan() { discover() }
-        @JavascriptInterface fun connect(address: String) { this@MainActivity.connect(address) }
-        @JavascriptInterface fun sendText(text: String, room: String) {
-            val p = JSONObject().put("id", UUID.randomUUID().toString()).put("type", "text").put("from", "me").put("room", room).put("body", text).put("ttl", 6).put("createdAt", System.currentTimeMillis())
-            emit("outgoing", p.toString()); broadcast(p)
+        @JavascriptInterface
+        fun start() {
+            runOnUiThread {
+                if (hasBtPermissions()) {
+                    ensureBluetooth()
+                    discover()
+                } else {
+                    emit("status", "Waiting for Bluetooth permissions…")
+                }
+            }
         }
-        @JavascriptInterface fun sendFile(name: String, mime: String, base64: String, room: String) {
-            if (base64.length > 10_000_000) { emit("error", "File too large. Keep files under about 7 MB in this prototype."); return }
-            val p = JSONObject().put("id", UUID.randomUUID().toString()).put("type", "file").put("from", "me").put("room", room).put("name", name).put("mime", mime).put("data", base64).put("ttl", 6).put("createdAt", System.currentTimeMillis())
-            emit("outgoing", p.toString()); broadcast(p)
+
+        @JavascriptInterface fun scan() {
+            runOnUiThread { discover() }
         }
-        @JavascriptInterface fun status(): String = JSONObject().put("device", adapter?.name ?: "Android").put("connected", peers.size).toString()
+
+        @JavascriptInterface fun connect(address: String) {
+            this@MainActivity.connect(address)
+        }
+
+        @JavascriptInterface
+        fun setDisplayName(name: String) {
+            val cleaned = name.trim().replace(Regex("[\\r\\n]"), "").take(32)
+            localDisplayName = cleaned.ifBlank { "BlueBridge user" }
+            peers.values.forEach { peer ->
+                peer.send(
+                    JSONObject()
+                        .put("id", UUID.randomUUID().toString())
+                        .put("type", "hello")
+                        .put("displayName", localDisplayName)
+                )
+            }
+        }
+
+        @JavascriptInterface
+        fun sendText(text: String, room: String) {
+            if (peers.isEmpty()) {
+                emit("error", "No Bluetooth peer is connected. Connect first, then send your message.")
+                return
+            }
+            val packet = JSONObject()
+                .put("id", UUID.randomUUID().toString())
+                .put("type", "text")
+                .put("from", "me")
+                .put("fromName", localDisplayName)
+                .put("room", room)
+                .put("body", text)
+                .put("ttl", 6)
+                .put("createdAt", System.currentTimeMillis())
+            emit("outgoing", packet.toString())
+            broadcast(packet)
+        }
+
+        @JavascriptInterface
+        fun sendFile(name: String, mime: String, base64: String, room: String) {
+            if (peers.isEmpty()) {
+                emit("error", "No Bluetooth peer is connected. Connect first, then send a file.")
+                return
+            }
+            if (base64.length > 10_000_000) {
+                emit("error", "File too large. Keep files under about 7 MB in this prototype.")
+                return
+            }
+            val packet = JSONObject()
+                .put("id", UUID.randomUUID().toString())
+                .put("type", "file")
+                .put("from", "me")
+                .put("fromName", localDisplayName)
+                .put("room", room)
+                .put("name", name)
+                .put("mime", mime)
+                .put("data", base64)
+                .put("ttl", 6)
+                .put("createdAt", System.currentTimeMillis())
+            emit("outgoing", packet.toString())
+            broadcast(packet)
+        }
+
+        @JavascriptInterface
+        fun status(): String = JSONObject()
+            .put("device", try { adapter?.name ?: "Android" } catch (_: Exception) { "Android" })
+            .put("connected", peers.size)
+            .toString()
     }
 
     inner class Peer(val socket: BluetoothSocket, val address: String) {
-        @Synchronized fun send(json: JSONObject) { try { val out = socket.outputStream; out.write((json.toString() + "\n").toByteArray(Charsets.UTF_8)); out.flush() } catch (_: Exception) {} }
+        @Synchronized
+        fun send(json: JSONObject) {
+            try {
+                val output = socket.outputStream
+                output.write((json.toString() + "\n").toByteArray(Charsets.UTF_8))
+                output.flush()
+            } catch (_: Exception) {
+            }
+        }
     }
 
     override fun onDestroy() {
-        if (receiverRegistered) try { unregisterReceiver(receiver) } catch (_: Exception) {}
+        if (receiverRegistered) {
+            try { unregisterReceiver(receiver) } catch (_: Exception) {}
+            receiverRegistered = false
+        }
         peers.values.forEach { try { it.socket.close() } catch (_: Exception) {} }
         try { server?.close() } catch (_: Exception) {}
         super.onDestroy()
