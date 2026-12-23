@@ -44,7 +44,7 @@ function drawDevices() {
   const root = $('devices');
   root.innerHTML = '';
   if (!devices.size) {
-    root.innerHTML = '<div class="empty">No devices found yet. Both phones should open BlueBridge and enable Bluetooth.</div>';
+    root.innerHTML = '<div class="empty">No devices found yet. Both phones should open Huddle and enable Bluetooth.</div>';
     return;
   }
   devices.forEach((d, address) => {
@@ -86,7 +86,7 @@ function addMessage(packet, mine = false, status = '') {
   let content = '';
   if (packet.type === 'file') {
     if (packet.uri) {
-      content = `<div>📎 ${esc(packet.name || 'Attachment')}</div><small>Saved to Downloads / BlueBridge</small><div><button class="open-file" data-uri="${esc(packet.uri)}">Open attachment</button></div>`;
+      content = `<div>📎 ${esc(packet.name || 'Attachment')}</div><small>Saved to Downloads / Huddle</small><div><button class="open-file" data-uri="${esc(packet.uri)}">Open attachment</button></div>`;
     } else if (packet.mime && packet.mime.startsWith('image/') && packet.data) {
       content = `<div>${esc(packet.name || 'Image')}</div><img src="data:${esc(packet.mime)};base64,${packet.data}" alt="${esc(packet.name || 'image')}">`;
     } else {
@@ -108,7 +108,7 @@ function send() {
   const value = $('message').value.trim();
   if (!value) return;
   if (!connected.size) {
-    setState('Not connected. Connect to a nearby BlueBridge user before sending.', false);
+    setState('Not connected. Connect to a nearby Huddle user before sending.', false);
     return;
   }
   const packet = {
@@ -201,7 +201,7 @@ function handleNativeEvent(event, value) {
     packet.type = 'file';
     packet.id = packet.transferId || makeId();
     addMessage(packet, false);
-    setState('Attachment received and saved in Downloads / BlueBridge.', true);
+    setState('Attachment received and saved in Downloads / Huddle.', true);
     return;
   }
 
@@ -228,11 +228,11 @@ function handleNativeEvent(event, value) {
 
 window.onNativeEvent = handleNativeEvent;
 
-let displayName = localStorage.getItem('bluebridgeDisplayName') || 'BlueBridge user';
+let displayName = localStorage.getItem('bluebridgeDisplayName') || 'Huddle user';
 $('displayName').value = displayName;
 nativeCall('setDisplayName', displayName);
 $('displayName').addEventListener('change', () => {
-  displayName = $('displayName').value.trim().slice(0, 32) || 'BlueBridge user';
+  displayName = $('displayName').value.trim().slice(0, 32) || 'Huddle user';
   $('displayName').value = displayName;
   localStorage.setItem('bluebridgeDisplayName', displayName);
   nativeCall('setDisplayName', displayName);

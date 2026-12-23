@@ -137,3 +137,9 @@ button:disabled { opacity: .55; cursor: default; box-shadow: none; }
   .panel { padding: 13px; }
   .foot { flex-direction: column; }
 }
+
+/* Huddle identity mark: two friendly shapes meeting in the middle. */
+.logo { position: relative; overflow: hidden; }
+.logo-shape { position: absolute; width: 15px; height: 19px; top: 11px; border-radius: 10px 10px 7px 10px; }
+.logo-shape-left { left: 8px; background: #fffdf7; transform: rotate(-42deg); }
+.logo-shape-right { right: 8px; background: #f08b65; transform: rotate(42deg) scaleX(-1); }

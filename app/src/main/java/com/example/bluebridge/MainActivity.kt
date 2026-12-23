@@ -39,7 +39,7 @@ class MainActivity : Activity() {
     @Volatile private var serverStarting = false
     @Volatile private var receiverRegistered = false
     @Volatile private var discoverabilityRequested = false
-    @Volatile private var localDisplayName = "BlueBridge user"
+    @Volatile private var localDisplayName = "Huddle user"
     private val uuid: UUID = UUID.fromString("4d2b6f70-8c4e-4d0a-9a6b-7a2b8c5d1e10")
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -97,7 +97,7 @@ class MainActivity : Activity() {
             ensureBluetooth()
             discover()
         } else if (requestCode == 44) {
-            emit("error", "Bluetooth permissions were denied. Allow Nearby devices permission in Android Settings and reopen BlueBridge.")
+            emit("error", "Bluetooth permissions were denied. Allow Nearby devices permission in Android Settings and reopen Huddle.")
         }
     }
 
@@ -127,7 +127,7 @@ class MainActivity : Activity() {
             discoverabilityRequested = false
             if (resultCode > 0) {
                 discoverabilityRequested = true
-                emit("status", "This phone is discoverable for up to 5 minutes. Keep BlueBridge open.")
+                emit("status", "This phone is discoverable for up to 5 minutes. Keep Huddle open.")
             } else {
                 emit("error", "Discoverability was not allowed. The other phone may not be able to find this phone.")
             }
@@ -150,7 +150,7 @@ class MainActivity : Activity() {
             val intent = Intent(BluetoothAdapter.ACTION_REQUEST_DISCOVERABLE).apply {
                 putExtra(BluetoothAdapter.EXTRA_DISCOVERABLE_DURATION, 300)
             }
-            emit("status", "Please allow BlueBridge to make this phone discoverable for up to 5 minutes.")
+            emit("status", "Please allow Huddle to make this phone discoverable for up to 5 minutes.")
             startActivityForResult(intent, 46)
         } catch (e: Exception) {
             discoverabilityRequested = false
@@ -163,12 +163,12 @@ class MainActivity : Activity() {
             if (serverStarting || server != null) return
             serverStarting = true
         }
-        thread(name = "BlueBridge-RFCOMM-listener") {
+        thread(name = "Huddle-RFCOMM-listener") {
             try {
-                val listeningSocket = adapter?.listenUsingRfcommWithServiceRecord("BlueBridge", uuid)
+                val listeningSocket = adapter?.listenUsingRfcommWithServiceRecord("Huddle", uuid)
                     ?: throw IllegalStateException("Bluetooth adapter unavailable")
                 server = listeningSocket
-                emit("status", "BlueBridge listener ready; waiting for an incoming connection")
+                emit("status", "Huddle listener ready; waiting for an incoming connection")
                 while (!isFinishing) {
                     val socket = listeningSocket.accept()
                     emit("status", "Incoming Bluetooth socket accepted; completing handshake…")
@@ -262,12 +262,12 @@ class MainActivity : Activity() {
         val deviceName = try { device.name ?: "nearby device" } catch (_: Exception) { "nearby device" }
         emit("connecting", JSONObject().put("address", address).put("name", deviceName).toString())
 
-        thread(name = "BlueBridge-RFCOMM-connect") {
+        thread(name = "Huddle-RFCOMM-connect") {
             var socket: BluetoothSocket? = null
             try {
                 emit("status", "Stopping Bluetooth discovery before connecting…")
                 adapter?.cancelDiscovery()
-                emit("status", "Creating secure BlueBridge Bluetooth socket…")
+                emit("status", "Creating secure Huddle Bluetooth socket…")
                 socket = device.createRfcommSocketToServiceRecord(uuid)
                 emit("status", "Negotiating secure Bluetooth connection with $deviceName…")
                 socket.connect()
@@ -304,7 +304,7 @@ class MainActivity : Activity() {
                 .put("displayName", localDisplayName)
         )
 
-        thread(name = "BlueBridge-peer-reader") {
+        thread(name = "Huddle-peer-reader") {
             try {
                 val input = BufferedReader(InputStreamReader(socket.inputStream))
                 while (true) {
@@ -364,7 +364,7 @@ class MainActivity : Activity() {
                         }
                         val savedUri = saveIncomingFile(transfer)
                         transfer.file.delete()
-                        emit("fileReceived", JSONObject().put("transferId", transferId).put("name", transfer.name).put("mime", transfer.mime).put("size", transfer.totalBytes).put("uri", savedUri?.toString() ?: "").put("location", "Downloads/BlueBridge").toString())
+                        emit("fileReceived", JSONObject().put("transferId", transferId).put("name", transfer.name).put("mime", transfer.mime).put("size", transfer.totalBytes).put("uri", savedUri?.toString() ?: "").put("location", "Downloads/Huddle").toString())
                     }
                 }
                 relayPacket(packet, fromAddress)
@@ -421,7 +421,7 @@ class MainActivity : Activity() {
             val values = ContentValues().apply {
                 put(MediaStore.MediaColumns.DISPLAY_NAME, safeName)
                 put(MediaStore.MediaColumns.MIME_TYPE, transfer.mime)
-                put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/BlueBridge")
+                put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/Huddle")
                 put(MediaStore.MediaColumns.IS_PENDING, 1)
             }
             val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
@@ -437,7 +437,7 @@ class MainActivity : Activity() {
                 throw e
             }
         }
-        val directory = File(getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), "BlueBridge").apply { mkdirs() }
+        val directory = File(getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), "Huddle").apply { mkdirs() }
         val destination = File(directory, safeName)
         FileInputStream(transfer.file).use { input -> FileOutputStream(destination).use { output -> input.copyTo(output) } }
         return Uri.fromFile(destination)
@@ -479,7 +479,7 @@ class MainActivity : Activity() {
         @JavascriptInterface
         fun setDisplayName(name: String) {
             val cleaned = name.trim().replace(Regex("[\\r\\n]"), "").take(32)
-            localDisplayName = cleaned.ifBlank { "BlueBridge user" }
+            localDisplayName = cleaned.ifBlank { "Huddle user" }
             peers.values.forEach { peer ->
                 peer.send(
                     JSONObject()
