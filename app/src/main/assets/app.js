@@ -4,6 +4,19 @@ const messages = new Set();
 const connected = new Set();
 const connecting = new Set();
 
+function makeId() {
+  return (window.crypto && crypto.randomUUID) ? crypto.randomUUID() : 'bb-' + Date.now() + '-' + Math.random().toString(16).slice(2);
+}
+
+function readBlobAsBase64(blob) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result).split(',')[1]);
+    reader.onerror = () => reject(reader.error || new Error('Could not read the selected file'));
+    reader.readAsDataURL(blob);
+  });
+}
+
 function esc(s) {
   return String(s).replace(/[&<>"']/g, c => ({
     '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
@@ -72,10 +85,12 @@ function addMessage(packet, mine = false, status = '') {
 
   let content = '';
   if (packet.type === 'file') {
-    if (packet.mime && packet.mime.startsWith('image/') && packet.data) {
+    if (packet.uri) {
+      content = `<div>📎 ${esc(packet.name || 'Attachment')}</div><small>Saved to Downloads / BlueBridge</small><div><button class="open-file" data-uri="${esc(packet.uri)}">Open attachment</button></div>`;
+    } else if (packet.mime && packet.mime.startsWith('image/') && packet.data) {
       content = `<div>${esc(packet.name || 'Image')}</div><img src="data:${esc(packet.mime)};base64,${packet.data}" alt="${esc(packet.name || 'image')}">`;
     } else {
-      content = `📎 ${esc(packet.name || 'File')}<br><small>Received over Bluetooth</small>`;
+      content = `📎 ${esc(packet.name || 'File')}<br><small>Attachment transfer</small>`;
     }
   } else {
     content = esc(packet.body || '');
@@ -84,6 +99,8 @@ function addMessage(packet, mine = false, status = '') {
   const sender = mine ? 'You' : esc(packet.fromName || 'Nearby user');
   el.innerHTML = `${content}<div class="meta">${sender} · ${new Date(packet.createdAt || Date.now()).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}${mine ? ' · ' + esc(status) : ''}</div>`;
   $('chat').appendChild(el);
+  const openButton = el.querySelector('.open-file');
+  if (openButton) openButton.onclick = () => nativeCall('openReceivedFile', openButton.dataset.uri);
   $('chat').scrollTop = $('chat').scrollHeight;
 }
 
@@ -95,7 +112,7 @@ function send() {
     return;
   }
   const packet = {
-    id: crypto.randomUUID(),
+    id: makeId(),
     type: 'text',
     from: 'me',
     fromName: displayName,
@@ -177,6 +194,35 @@ function handleNativeEvent(event, value) {
     const target = Array.from(document.querySelectorAll('.msg')).find(el => el.dataset.messageId === (packet.messageId || ''));
     const meta = target?.querySelector('.meta');
     if (meta) meta.textContent = meta.textContent.replace(/sending|sent/g, 'delivered');
+    return;
+  }
+
+  if (event === 'fileReceived') {
+    packet.type = 'file';
+    packet.id = packet.transferId || makeId();
+    addMessage(packet, false);
+    setState('Attachment received and saved in Downloads / BlueBridge.', true);
+    return;
+  }
+
+  if (event === 'fileReceiveProgress') {
+    const total = Number(packet.total || 0);
+    const received = Number(packet.received || 0);
+    const percent = total > 0 ? Math.min(100, Math.floor(received * 100 / total)) : 0;
+    setState('Receiving ' + (packet.name || 'attachment') + ' · ' + percent + '%', true);
+    return;
+  }
+
+  if (event === 'fileSendComplete') {
+    const target = document.querySelector('[data-message-id="' + CSS.escape(packet.transferId || '') + '"] .meta');
+    if (target) target.textContent = 'You · ' + new Date().toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'}) + ' · transfer sent';
+    setState('Attachment sent to connected phone(s).', true);
+    return;
+  }
+
+  if (event === 'fileTransferError') {
+    setState('Attachment failed: ' + (packet.reason || 'Bluetooth transfer error'), false);
+    return;
   }
 }
 
@@ -204,34 +250,38 @@ $('file').onchange = async event => {
   const file = event.target.files[0];
   if (!file) return;
   if (!connected.size) {
-    setState('Not connected. Connect to a nearby user before sending a file.', false);
+    setState('Connect to a nearby person before sharing an attachment.', false);
     event.target.value = '';
     return;
   }
-  if (file.size > 7 * 1024 * 1024) {
-    alert('Please choose a file smaller than 7 MB.');
+
+  const transferId = makeId();
+  const mime = file.type || 'application/octet-stream';
+  addMessage({id: transferId, type: 'file', name: file.name, mime, createdAt: Date.now()}, true, 'preparing');
+  setState('Preparing ' + file.name + '…', true);
+  try {
+    if (!nativeCall('beginFileTransfer', transferId, file.name, mime, file.size, 'everyone')) {
+      throw new Error('Could not start the attachment transfer.');
+    }
+    // Small sequential chunks avoid loading the entire attachment into memory
+    // or constructing one enormous JSON/Bluetooth message.
+    const chunkSize = 24 * 1024;
+    let index = 0;
+    for (let offset = 0; offset < file.size; offset += chunkSize) {
+      const base64 = await readBlobAsBase64(file.slice(offset, Math.min(offset + chunkSize, file.size)));
+      if (!nativeCall('sendFileChunk', transferId, index, base64)) {
+        throw new Error('The Bluetooth connection is unavailable.');
+      }
+      index++;
+      const percent = Math.min(100, Math.floor(Math.min(offset + chunkSize, file.size) * 100 / Math.max(file.size, 1)));
+      setState('Sending ' + file.name + ' · ' + percent + '%', true);
+    }
+    nativeCall('endFileTransfer', transferId, file.name);
+  } catch (error) {
+    setState('Attachment failed: ' + (error.message || error), false);
+  } finally {
     event.target.value = '';
-    return;
   }
-  const data = await new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result).split(',')[1]);
-    reader.onerror = reject;
-    reader.readAsDataURL(file);
-  });
-  const packet = {
-    id: crypto.randomUUID(),
-    type: 'file',
-    from: 'me',
-    fromName: displayName,
-    name: file.name,
-    mime: file.type || 'application/octet-stream',
-    data,
-    createdAt: Date.now()
-  };
-  addMessage(packet, true, 'sending');
-  nativeCall('sendFile', file.name, packet.mime, data, 'everyone');
-  event.target.value = '';
 };
 
 setTimeout(() => nativeCall('start'), 600);
