@@ -7,10 +7,18 @@ import android.content.*
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
+import android.net.Uri
+import android.provider.MediaStore
+import android.content.ContentValues
+import android.util.Base64
 import android.webkit.*
 import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.InputStreamReader
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.concurrent.thread
@@ -25,6 +33,8 @@ class MainActivity : Activity() {
     private val seen = ConcurrentHashMap.newKeySet<String>()
     private val found = ConcurrentHashMap<String, BluetoothDevice>()
     private val connecting = ConcurrentHashMap.newKeySet<String>()
+    private data class IncomingTransfer(val file: File, val name: String, val mime: String, val totalBytes: Long, var receivedBytes: Long = 0)
+    private val incomingTransfers = ConcurrentHashMap<String, IncomingTransfer>()
     @Volatile private var server: BluetoothServerSocket? = null
     @Volatile private var serverStarting = false
     @Volatile private var receiverRegistered = false
@@ -323,6 +333,46 @@ class MainActivity : Activity() {
 
         val id = packet.optString("id")
         if (id.isBlank()) return
+        if (type == "fileStart" || type == "fileChunk" || type == "fileEnd") {
+            if (!seen.add(id)) return
+            try {
+                when (type) {
+                    "fileStart" -> {
+                        val transferId = packet.optString("transferId")
+                        val name = packet.optString("name").ifBlank { "attachment" }
+                        val mime = packet.optString("mime").ifBlank { "application/octet-stream" }
+                        val total = packet.optLong("size", -1L)
+                        if (transferId.isBlank() || total < 0L) throw IllegalArgumentException("Invalid file transfer details")
+                        val temp = File.createTempFile("bluebridge_", ".part", cacheDir)
+                        incomingTransfers[transferId] = IncomingTransfer(temp, name, mime, total)
+                        emit("fileReceiveProgress", JSONObject().put("transferId", transferId).put("name", name).put("received", 0).put("total", total).toString())
+                    }
+                    "fileChunk" -> {
+                        val transferId = packet.optString("transferId")
+                        val transfer = incomingTransfers[transferId] ?: throw IllegalStateException("File transfer was not started")
+                        val bytes = Base64.decode(packet.optString("data"), Base64.NO_WRAP)
+                        FileOutputStream(transfer.file, true).use { it.write(bytes) }
+                        transfer.receivedBytes += bytes.size
+                        emit("fileReceiveProgress", JSONObject().put("transferId", transferId).put("name", transfer.name).put("received", transfer.receivedBytes).put("total", transfer.totalBytes).toString())
+                    }
+                    "fileEnd" -> {
+                        val transferId = packet.optString("transferId")
+                        val transfer = incomingTransfers.remove(transferId) ?: throw IllegalStateException("File transfer was not found")
+                        if (transfer.receivedBytes != transfer.totalBytes) {
+                            transfer.file.delete()
+                            throw IllegalStateException("Attachment incomplete (${transfer.receivedBytes} of ${transfer.totalBytes} bytes received)")
+                        }
+                        val savedUri = saveIncomingFile(transfer)
+                        transfer.file.delete()
+                        emit("fileReceived", JSONObject().put("transferId", transferId).put("name", transfer.name).put("mime", transfer.mime).put("size", transfer.totalBytes).put("uri", savedUri?.toString() ?: "").put("location", "Downloads/BlueBridge").toString())
+                    }
+                }
+                relayPacket(packet, fromAddress)
+            } catch (e: Exception) {
+                emit("fileTransferError", JSONObject().put("name", packet.optString("name", "Attachment")).put("reason", e.message ?: e.javaClass.simpleName).toString())
+            }
+            return
+        }
         if (type == "ack") {
             emit("delivery", packet.toString())
             val ackTtl = packet.optInt("ttl", 0)
@@ -351,11 +401,48 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun broadcast(packet: JSONObject) {
+    private fun relayPacket(packet: JSONObject, fromAddress: String) {
+        val ttl = packet.optInt("ttl", 0)
+        if (ttl > 0) {
+            packet.put("ttl", ttl - 1)
+            peers.values.filter { it.address != fromAddress }.forEach { it.send(packet) }
+        }
+    }
+
+    private fun broadcast(packet: JSONObject): Int {
         val id = packet.optString("id")
         if (id.isNotBlank()) seen.add(id)
-        peers.values.forEach { it.send(packet) }
+        return peers.values.count { it.send(packet) }
     }
+
+    private fun saveIncomingFile(transfer: IncomingTransfer): Uri? {
+        val safeName = transfer.name.substringAfterLast('/').substringAfterLast('\\').ifBlank { "attachment" }
+        if (Build.VERSION.SDK_INT >= 29) {
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, safeName)
+                put(MediaStore.Downloads.MIME_TYPE, transfer.mime)
+                put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/BlueBridge")
+                put(MediaStore.Downloads.IS_PENDING, 1)
+            }
+            val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                ?: throw IllegalStateException("Could not create a file in Downloads")
+            try {
+                contentResolver.openOutputStream(uri)?.use { output -> FileInputStream(transfer.file).use { input -> input.copyTo(output) } }
+                    ?: throw IllegalStateException("Could not write the received attachment")
+                val ready = ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }
+                contentResolver.update(uri, ready, null, null)
+                return uri
+            } catch (e: Exception) {
+                contentResolver.delete(uri, null, null)
+                throw e
+            }
+        }
+        val directory = File(getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), "BlueBridge").apply { mkdirs() }
+        val destination = File(directory, safeName)
+        FileInputStream(transfer.file).use { input -> FileOutputStream(destination).use { output -> input.copyTo(output) } }
+        return Uri.fromFile(destination)
+    }
+
 
     private fun emit(event: String, value: String) {
         runOnUiThread {
@@ -423,16 +510,52 @@ class MainActivity : Activity() {
         }
 
         @JavascriptInterface
+        fun beginFileTransfer(transferId: String, name: String, mime: String, size: Long, room: String) {
+            if (peers.isEmpty()) {
+                emit("fileTransferError", JSONObject().put("name", name).put("reason", "Connect to a nearby person before sharing a file.").toString())
+                return
+            }
+            val packet = JSONObject().put("id", "$transferId:start").put("type", "fileStart").put("transferId", transferId)
+                .put("name", name).put("mime", mime).put("size", size).put("room", room).put("ttl", 6)
+            if (broadcast(packet) == 0) emit("fileTransferError", JSONObject().put("name", name).put("reason", "Could not send the file to a connected phone.").toString())
+        }
+
+        @JavascriptInterface
+        fun sendFileChunk(transferId: String, index: Int, base64: String) {
+            val packet = JSONObject().put("id", "$transferId:chunk:$index").put("type", "fileChunk").put("transferId", transferId)
+                .put("index", index).put("data", base64).put("ttl", 6)
+            if (broadcast(packet) == 0) emit("fileTransferError", JSONObject().put("name", "Attachment").put("reason", "Bluetooth connection was lost during transfer.").toString())
+            else emit("fileSendProgress", JSONObject().put("transferId", transferId).put("index", index).toString())
+        }
+
+        @JavascriptInterface
+        fun endFileTransfer(transferId: String, name: String) {
+            val packet = JSONObject().put("id", "$transferId:end").put("type", "fileEnd").put("transferId", transferId)
+                .put("name", name).put("ttl", 6)
+            if (broadcast(packet) == 0) emit("fileTransferError", JSONObject().put("name", name).put("reason", "Could not finish sending the attachment.").toString())
+            else emit("fileSendComplete", JSONObject().put("transferId", transferId).put("name", name).toString())
+        }
+
+        @JavascriptInterface
+        fun openReceivedFile(uri: String) {
+            try {
+                val intent = Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(Uri.parse(uri), "*/*")
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                startActivity(Intent.createChooser(intent, "Open attachment"))
+            } catch (e: Exception) {
+                emit("error", "Could not open attachment: ${e.message ?: e.javaClass.simpleName}")
+            }
+        }
+
+        @JavascriptInterface
         fun sendFile(name: String, mime: String, base64: String, room: String) {
             if (peers.isEmpty()) {
                 emit("error", "No Bluetooth peer is connected. Connect first, then send a file.")
                 return
             }
-            if (base64.length > 10_000_000) {
-                emit("error", "File too large. Keep files under about 7 MB in this prototype.")
-                return
-            }
-            val packet = JSONObject()
+                        val packet = JSONObject()
                 .put("id", UUID.randomUUID().toString())
                 .put("type", "file")
                 .put("from", "me")
@@ -456,12 +579,14 @@ class MainActivity : Activity() {
 
     inner class Peer(val socket: BluetoothSocket, val address: String) {
         @Synchronized
-        fun send(json: JSONObject) {
-            try {
+        fun send(json: JSONObject): Boolean {
+            return try {
                 val output = socket.outputStream
                 output.write((json.toString() + "\n").toByteArray(Charsets.UTF_8))
                 output.flush()
+                true
             } catch (_: Exception) {
+                false
             }
         }
     }
