@@ -10,42 +10,42 @@
 <header>
   <div class="brand">
     <div class="logo">ᛒ</div>
-    <div><b>BlueBridge</b><small>Bluetooth-only messenger</small></div>
+    <div><b>BlueBridge</b><small>Private nearby chat</small></div>
   </div>
   <div id="state" class="pill">Starting Bluetooth…</div>
 </header>
 <main>
   <section class="top">
-    <div><h1>Nearby network</h1><p>Messages move phone-to-phone. No internet or Wi-Fi.</p></div>
+    <div><h1>Share with people nearby</h1><p>Chat and share directly with people around you. No internet needed.</p></div>
     <button id="scan">Scan</button>
   </section>
 
   <section class="panel profilepanel">
-    <div class="sectionhead"><b>Your display name</b><span>Shown to connected peers</span></div>
+    <div class="sectionhead"><b>Your name</b><span>What others will see</span></div>
     <input id="displayName" maxlength="32" placeholder="Choose a name" autocomplete="nickname">
   </section>
 
   <section class="panel">
-    <div class="sectionhead"><b>Nearby devices</b><span id="peerCount">0 connected</span></div>
+    <div class="sectionhead"><b>People nearby</b><span id="peerCount">0 connected</span></div>
     <div id="devices" class="devices">
       <div class="empty">Looking for nearby Bluetooth devices…</div>
     </div>
   </section>
 
   <section class="panel chatpanel">
-    <div class="sectionhead"><b>Group chat · Everyone nearby</b><span class="secure">● Local</span></div>
+    <div class="sectionhead"><b>Your conversation</b><span class="secure">● Private</span></div>
     <div id="chat" class="chat">
       <div class="welcome">
         <div class="bubbleicon">✦</div>
-        <b>Your private Bluetooth room</b>
-        <p>Connect to another phone to start chatting. Messages can be relayed by connected phones (up to 6 hops).</p>
+        <b>A little space to catch up</b>
+        <p>Connect with someone nearby to start chatting and sharing.</p>
       </div>
     </div>
-    <div class="attachrow"><label class="attach" for="file">＋ Attach photo / file</label><input id="file" type="file" hidden></div>
+    <div class="attachrow"><label class="attach" for="file">＋ Share a photo or file</label><input id="file" type="file" hidden></div>
     <div class="composer"><input id="message" placeholder="Type a message…" autocomplete="off"><button id="send">➤</button></div>
-    <small class="hint">Keep this app open while testing. Prototype file limit ~7 MB.</small>
+    <small class="hint">Keep BlueBridge open while sending or receiving attachments.</small>
   </section>
-  <section class="foot"><span>🔒 Stored on this device</span><span>BlueBridge v0.2 connection test</span></section>
+  <section class="foot"><span>🔒 No account or internet needed</span><span>Made for nearby moments</span></section>
 </main>
 <script src="app.js"></script>
 </body>
